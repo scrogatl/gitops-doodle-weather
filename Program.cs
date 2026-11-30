@@ -28,7 +28,10 @@ var connString = new MySqlConnectionStringBuilder
 }.ConnectionString;
 var shard = Env("SHARD", "na");
 // % of requests that also run the deliberately slow "anomaly" query (full scan + correlated subquery).
-var slowQueryPct = int.Parse(Env("SLOW_QUERY_PCT", "10"));
+var slowQueryPct = int.Parse(Env("SLOW_QUERY_PCT", "100"));
+// % of requests that hold a lock on forecast_requests for REPORT_LOCK_SECONDS, blocking other requests' INSERTs.
+var reportLockPct = int.Parse(Env("REPORT_LOCK_PCT", "2"));
+var reportLockSeconds = int.Parse(Env("REPORT_LOCK_SECONDS", "30"));
 
 app.MapGet("/weatherforecast", async (ILogger<Program> log) =>
 {
@@ -78,6 +81,26 @@ app.MapGet("/weatherforecast", async (ILogger<Program> log) =>
         cmd.Parameters.AddWithValue("@station", stationId);
         var anomalies = await cmd.ExecuteScalarAsync();
         log.LogWarning("[weather] ran slow anomaly scan for {Code}: {Anomalies} anomalies", code, anomalies);
+    }
+
+    if (Random.Shared.Next(100) < reportLockPct)
+    {
+        // Simulates a reporting job holding locks: locks the last hour of forecast_requests, including the gap
+        // after the newest row under REPEATABLE READ, so every request's INSERT below waits until commit.
+        log.LogWarning("[weather] holding report lock on forecast_requests for {Seconds}s", reportLockSeconds);
+        await using var tx = await conn.BeginTransactionAsync();
+        await using (var cmd = new MySqlCommand(
+            "SELECT COUNT(*) FROM forecast_requests WHERE requested_at >= NOW(3) - INTERVAL 1 HOUR FOR UPDATE", conn, tx))
+        {
+            await cmd.ExecuteScalarAsync();
+        }
+        await using (var cmd = new MySqlCommand("SELECT SLEEP(@seconds)", conn, tx))
+        {
+            cmd.Parameters.AddWithValue("@seconds", reportLockSeconds);
+            await cmd.ExecuteScalarAsync();
+        }
+        await tx.CommitAsync();
+        log.LogWarning("[weather] released report lock");
     }
 
     // Tomorrow's "forecast" is today's reading with a bit of drift.
