@@ -28,22 +28,36 @@ var connString = new MySqlConnectionStringBuilder
 }.ConnectionString;
 var shard = Env("SHARD", "na");
 // % of requests that also run the deliberately slow "anomaly" query (full scan + correlated subquery).
-var slowQueryPct = int.Parse(Env("SLOW_QUERY_PCT", "100"));
+var slowQueryPct = int.Parse(Env("SLOW_QUERY_PCT", "100"));  // mutable at runtime via /admin/config
 // % of requests that hold a lock on forecast_requests for REPORT_LOCK_SECONDS, blocking other requests' INSERTs.
-var reportLockPct = int.Parse(Env("REPORT_LOCK_PCT", "2"));
+var reportLockPct = int.Parse(Env("REPORT_LOCK_PCT", "2"));  // mutable at runtime via /admin/config
 var reportLockSeconds = int.Parse(Env("REPORT_LOCK_SECONDS", "30"));
 
-app.MapGet("/weatherforecast", async (ILogger<Program> log) =>
+// Runtime fault-injection knobs, driven by the demo UI. Not persisted.
+app.MapGet("/admin/config", () => new Dictionary<string, int> { ["SLOW_QUERY_PCT"] = slowQueryPct, ["REPORT_LOCK_PCT"] = reportLockPct });
+app.MapPost("/admin/config", (Dictionary<string, int> body) =>
+{
+    if (body.TryGetValue("SLOW_QUERY_PCT", out var s)) slowQueryPct = s;
+    if (body.TryGetValue("REPORT_LOCK_PCT", out var l)) reportLockPct = l;
+    return new Dictionary<string, int> { ["SLOW_QUERY_PCT"] = slowQueryPct, ["REPORT_LOCK_PCT"] = reportLockPct };
+});
+
+// Optional ?station=KSEA picks a station; ?slow=true forces the slow anomaly query.
+app.MapGet("/weatherforecast", async (ILogger<Program> log, string? station, bool? slow) =>
 {
     await using var conn = new MySqlConnection(connString);
     await conn.OpenAsync();
 
     // Pick a station (ORDER BY RAND() on purpose: a classic query-analysis talking point).
     int stationId; string code, city;
-    await using (var cmd = new MySqlCommand("SELECT id, code, city FROM stations ORDER BY RAND() LIMIT 1", conn))
-    await using (var r = await cmd.ExecuteReaderAsync())
+    await using (var cmd = new MySqlCommand(
+        station is null
+            ? "SELECT id, code, city FROM stations ORDER BY RAND() LIMIT 1"
+            : "SELECT id, code, city FROM stations WHERE code = @code", conn))
     {
-        await r.ReadAsync();
+        if (station is not null) cmd.Parameters.AddWithValue("@code", station);
+        await using var r = await cmd.ExecuteReaderAsync();
+        if (!await r.ReadAsync()) return Results.NotFound($"unknown station {station}");
         (stationId, code, city) = (r.GetInt32(0), r.GetString(1), r.GetString(2));
     }
 
@@ -72,7 +86,7 @@ app.MapGet("/weatherforecast", async (ILogger<Program> log) =>
         (lowC, highC) = (r.GetDecimal(0), r.GetDecimal(1));
     }
 
-    if (Random.Shared.Next(100) < slowQueryPct)
+    if (slow == true || Random.Shared.Next(100) < slowQueryPct)
     {
         await using var cmd = new MySqlCommand(
             "SELECT COUNT(*) FROM observations o1 " +
@@ -119,12 +133,12 @@ app.MapGet("/weatherforecast", async (ILogger<Program> log) =>
     }
 
     log.LogInformation("[weather] request served by weather (.NET): {Code} {City} {TempC}C {Summary}", code, city, forecastC, summary);
-    return new[]
+    return Results.Ok(new[]
     {
         new WeatherForecast(
             DateOnly.FromDateTime(DateTime.Now.AddDays(1)), forecastC, summary,
             code, city, observedAt, currentC, lowC, highC)
-    };
+    });
 })
 .WithName("GetWeatherForecast")
 .WithOpenApi();
